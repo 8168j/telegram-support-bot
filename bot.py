@@ -4,25 +4,24 @@ import sqlite3
 import asyncio
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message
 from aiogram.filters import CommandStart
+from aiogram.types import Message
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
 
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
-if not TOKEN or not ADMIN_ID:
+if not TOKEN or ADMIN_ID == 0:
     raise ValueError("BOT_TOKEN یا ADMIN_ID تنظیم نشده است")
 
 bot = Bot(
     token=TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+    default=DefaultBotProperties()
 )
 
 dp = Dispatcher()
 
-# ذخیره ارتباط پیام مدیر با مشتری
+# ذخیره ارتباط پیام مدیر و مشتری
 db = sqlite3.connect("messages.db")
 db.execute("""
 CREATE TABLE IF NOT EXISTS tickets (
@@ -37,11 +36,11 @@ db.commit()
 async def start(message: Message):
     await message.answer(
         "سلام! به پشتیبانی خوش آمدید.\n"
-        "پیام متنی خود را ارسال کنید تا به پشتیبانی منتقل شود."
+        "لطفاً پیام متنی خود را ارسال کنید."
     )
 
 
-# دریافت پیام مشتری و انتقال به مدیر
+# پیام مشتری
 @dp.message(F.from_user.id != ADMIN_ID)
 async def customer_message(message: Message):
 
@@ -52,8 +51,8 @@ async def customer_message(message: Message):
     try:
         sent = await bot.send_message(
             ADMIN_ID,
-            f"📩 پیام جدید از مشتری\n"
-            f"شناسه مشتری: <code>{message.from_user.id}</code>\n\n"
+            f"📩 تیکت جدید\n"
+            f"شناسه مشتری: {message.from_user.id}\n\n"
             f"{message.text}"
         )
 
@@ -70,7 +69,7 @@ async def customer_message(message: Message):
 
     except Exception:
         await message.answer(
-            "ارسال پیام با مشکل مواجه شد. لطفاً کمی بعد دوباره تلاش کنید."
+            "ارسال پیام انجام نشد. لطفاً بعداً دوباره تلاش کنید."
         )
 
 
@@ -80,7 +79,7 @@ async def admin_reply(message: Message):
 
     if not message.reply_to_message:
         await message.answer(
-            "برای پاسخ به مشتری، روی پیام او Reply کنید."
+            "برای پاسخ به مشتری، روی پیام اصلی او Reply کنید."
         )
         return
 
@@ -90,9 +89,7 @@ async def admin_reply(message: Message):
     ).fetchone()
 
     if not result:
-        await message.answer(
-            "مشتری این پیام پیدا نشد. لطفاً روی پیام اصلی مشتری Reply کنید."
-        )
+        await message.answer("پیام مشتری پیدا نشد.")
         return
 
     customer_id = result[0]
@@ -106,7 +103,7 @@ async def admin_reply(message: Message):
         await message.answer("✅ پاسخ برای مشتری ارسال شد.")
 
     except Exception:
-        await message.answer("ارسال پاسخ انجام نشد. دوباره تلاش کنید.")
+        await message.answer("ارسال پاسخ ناموفق بود.")
 
 
 async def main():
