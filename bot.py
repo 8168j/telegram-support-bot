@@ -2,26 +2,32 @@
 import os
 import sqlite3
 import asyncio
+import logging
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message
-from aiogram.client.default import DefaultBotProperties
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+logging.basicConfig(level=logging.INFO)
 
-if not TOKEN or ADMIN_ID == 0:
-    raise ValueError("BOT_TOKEN یا ADMIN_ID تنظیم نشده است")
-
-bot = Bot(
-    token=TOKEN,
-    default=DefaultBotProperties()
+TOKEN = (
+    os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("TELEGRAM_TOKEN")
+    or os.getenv("TOKEN")
 )
 
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+
+if not TOKEN:
+    raise ValueError("توکن ربات تنظیم نشده است")
+
+if ADMIN_ID == 0:
+    raise ValueError("ADMIN_ID تنظیم نشده است")
+
+bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-# ذخیره ارتباط پیام مدیر و مشتری
 db = sqlite3.connect("messages.db")
 db.execute("""
 CREATE TABLE IF NOT EXISTS tickets (
@@ -40,7 +46,7 @@ async def start(message: Message):
     )
 
 
-# پیام مشتری
+# دریافت پیام مشتری
 @dp.message(F.from_user.id != ADMIN_ID)
 async def customer_message(message: Message):
 
@@ -68,8 +74,9 @@ async def customer_message(message: Message):
         )
 
     except Exception:
+        logging.exception("خطا در ارسال پیام مشتری")
         await message.answer(
-            "ارسال پیام انجام نشد. لطفاً بعداً دوباره تلاش کنید."
+            "ارسال پیام با مشکل مواجه شد. لطفاً بعداً تلاش کنید."
         )
 
 
@@ -103,10 +110,13 @@ async def admin_reply(message: Message):
         await message.answer("✅ پاسخ برای مشتری ارسال شد.")
 
     except Exception:
+        logging.exception("خطا در ارسال پاسخ مدیر")
         await message.answer("ارسال پاسخ ناموفق بود.")
 
 
 async def main():
+    await bot.delete_webhook(drop_pending_updates=True)
+    logging.info("ربات پشتیبانی آماده اجراست.")
     await dp.start_polling(bot)
 
 
