@@ -1,35 +1,31 @@
 
 import os
 import sqlite3
-from aiohttp import web
+import asyncio
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message
-from aiogram.filters import CommandStart, Command
-from aiogram.webhook.aiohttp_server import (
-    SimpleRequestHandler,
-    setup_application,
-)
+from aiogram.filters import CommandStart
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 
-WEBHOOK_PATH = "/telegram-webhook"
+if not TOKEN or not ADMIN_ID:
+    raise ValueError("BOT_TOKEN یا ADMIN_ID تنظیم نشده است")
 
-if not TOKEN:
-    raise RuntimeError("BOT_TOKEN is missing")
+bot = Bot(
+    token=TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+)
 
-if ADMIN_ID == 0:
-    raise RuntimeError("ADMIN_ID is missing")
-
-bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-# Database
+# ذخیره ارتباط پیام مدیر با مشتری
 db = sqlite3.connect("messages.db")
 db.execute("""
-CREATE TABLE IF NOT EXISTS messages (
+CREATE TABLE IF NOT EXISTS tickets (
     admin_message_id INTEGER PRIMARY KEY,
     customer_id INTEGER NOT NULL
 )
@@ -37,23 +33,48 @@ CREATE TABLE IF NOT EXISTS messages (
 db.commit()
 
 
-# Show Telegram ID
-@dp.message(Command("myid"))
-async def show_id(message: Message):
-    await message.answer(
-        f"Your Telegram ID: {message.from_user.id}"
-    )
-
-
-# Start command
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "سلام! پیام متنی خود را برای پشتیبانی ارسال کنید."
+        "سلام! به پشتیبانی خوش آمدید.\n"
+        "پیام متنی خود را ارسال کنید تا به پشتیبانی منتقل شود."
     )
 
 
-# Admin replies to customer messages
+# دریافت پیام مشتری و انتقال به مدیر
+@dp.message(F.from_user.id != ADMIN_ID)
+async def customer_message(message: Message):
+
+    if not message.text:
+        await message.answer("لطفاً فقط پیام متنی ارسال کنید.")
+        return
+
+    try:
+        sent = await bot.send_message(
+            ADMIN_ID,
+            f"📩 پیام جدید از مشتری\n"
+            f"شناسه مشتری: <code>{message.from_user.id}</code>\n\n"
+            f"{message.text}"
+        )
+
+        db.execute(
+            "INSERT OR REPLACE INTO tickets VALUES (?, ?)",
+            (sent.message_id, message.from_user.id)
+        )
+        db.commit()
+
+        await message.answer(
+            "✅ تیکت شما ثبت شد.\n"
+            "لطفاً منتظر پاسخ پشتیبانی باشید. 🌹"
+        )
+
+    except Exception:
+        await message.answer(
+            "ارسال پیام با مشکل مواجه شد. لطفاً کمی بعد دوباره تلاش کنید."
+        )
+
+
+# پاسخ مدیر با Reply
 @dp.message(F.from_user.id == ADMIN_ID)
 async def admin_reply(message: Message):
 
@@ -63,88 +84,34 @@ async def admin_reply(message: Message):
         )
         return
 
-    row = db.execute(
-        "SELECT customer_id FROM messages WHERE admin_message_id = ?",
+    result = db.execute(
+        "SELECT customer_id FROM tickets WHERE admin_message_id = ?",
         (message.reply_to_message.message_id,)
     ).fetchone()
 
-    if not row:
+    if not result:
         await message.answer(
-            "پیام مشتری پیدا نشد."
+            "مشتری این پیام پیدا نشد. لطفاً روی پیام اصلی مشتری Reply کنید."
         )
         return
 
-    await bot.copy_message(
-        chat_id=row[0],
-        from_chat_id=message.chat.id,
-        message_id=message.message_id
-    )
+    customer_id = result[0]
 
-
-# Customer messages
-@dp.message(F.from_user.id != ADMIN_ID)
-async def customer_message(message: Message):
-
-    if not message.text:
-        await message.answer(
-            "لطفاً فقط پیام متنی ارسال کنید."
+    try:
+        await bot.copy_message(
+            chat_id=customer_id,
+            from_chat_id=ADMIN_ID,
+            message_id=message.message_id
         )
-        return
+        await message.answer("✅ پاسخ برای مشتری ارسال شد.")
 
-    sent = await bot.copy_message(
-        chat_id=ADMIN_ID,
-        from_chat_id=message.chat.id,
-        message_id=message.message_id
-    )
-
-    db.execute(
-        "INSERT OR REPLACE INTO messages VALUES (?, ?)",
-        (sent.message_id, message.from_user.id)
-    )
-    db.commit()
-
-    await message.answer(
-        "پیام شما به پشتیبانی ارسال شد."
-    )
+    except Exception:
+        await message.answer("ارسال پاسخ انجام نشد. دوباره تلاش کنید.")
 
 
-# Webhook startup
-async def on_startup(bot: Bot):
-    base_url = os.getenv("RENDER_EXTERNAL_URL")
-
-    if not base_url:
-        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
-
-    await bot.set_webhook(
-        url=base_url.rstrip("/") + WEBHOOK_PATH,
-        secret_token=WEBHOOK_SECRET
-    )
-
-
-# Webhook shutdown
-async def on_shutdown(bot: Bot):
-    await bot.delete_webhook()
-    await bot.session.close()
-    db.close()
-
-
-dp.startup.register(on_startup)
-dp.shutdown.register(on_shutdown)
-
-app = web.Application()
-
-SimpleRequestHandler(
-    dispatcher=dp,
-    bot=bot,
-    secret_token=WEBHOOK_SECRET
-).register(app, path=WEBHOOK_PATH)
-
-setup_application(app, dp, bot=bot)
+async def main():
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
-    web.run_app(
-        app,
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", "10000"))
-    )
+    asyncio.run(main())
