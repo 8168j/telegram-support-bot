@@ -1,4 +1,3 @@
-
 import os
 import sqlite3
 import asyncio
@@ -54,12 +53,22 @@ async def customer_message(message: Message):
         await message.answer("لطفاً فقط پیام متنی ارسال کنید.")
         return
 
+    username = (
+        f"@{message.from_user.username}"
+        if message.from_user.username
+        else "ندارد"
+    )
+
+    name = message.from_user.full_name or "نامشخص"
+
     try:
         sent = await bot.send_message(
             ADMIN_ID,
             f"📩 تیکت جدید\n"
-            f"شناسه مشتری: {message.from_user.id}\n\n"
-            f"{message.text}"
+            f"👤 نام مشتری: {name}\n"
+            f"🔹 نام کاربری: {username}\n"
+            f"🆔 شناسه مشتری: {message.from_user.id}\n\n"
+            f"💬 پیام:\n{message.text}"
         )
 
         db.execute(
