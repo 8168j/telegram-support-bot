@@ -1,131 +1,89 @@
+
 import os
-import sqlite3
 import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 
 logging.basicConfig(level=logging.INFO)
 
-TOKEN = (
-    os.getenv("BOT_TOKEN")
-    or os.getenv("TELEGRAM_BOT_TOKEN")
-    or os.getenv("TELEGRAM_TOKEN")
-    or os.getenv("TOKEN")
-)
-
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+TOKEN = os.getenv("BOT_TOKEN")
 
 if not TOKEN:
-    raise ValueError("توکن ربات تنظیم نشده است")
-
-if ADMIN_ID == 0:
-    raise ValueError("ADMIN_ID تنظیم نشده است")
+    raise ValueError("BOT_TOKEN تنظیم نشده است.")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-db = sqlite3.connect("messages.db")
-db.execute("""
-CREATE TABLE IF NOT EXISTS tickets (
-    admin_message_id INTEGER PRIMARY KEY,
-    customer_id INTEGER NOT NULL
+main_menu = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🛒 خرید کانفیگ")],
+        [KeyboardButton(text="🔄 تمدید کانفیگ")],
+        [KeyboardButton(text="🎁 دعوت دوستان")],
+        [KeyboardButton(text="🎫 کد هدیه")],
+        [KeyboardButton(text="📞 پشتیبانی")],
+        [KeyboardButton(text="📖 راهنمای خرید")]
+    ],
+    resize_keyboard=True
 )
-""")
-db.commit()
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "سلام! به پشتیبانی خوش آمدید.\n"
-        "لطفاً پیام متنی خود را ارسال کنید."
+        "سلام! به فروشگاه NOVA CONFIG خوش آمدی 🌐\n\n"
+        "برای شروع یکی از گزینه‌های زیر را انتخاب کن:",
+        reply_markup=main_menu
     )
 
 
-# دریافت پیام مشتری
-@dp.message(F.from_user.id != ADMIN_ID)
-async def customer_message(message: Message):
-
-    if not message.text:
-        await message.answer("لطفاً فقط پیام متنی ارسال کنید.")
-        return
-
-    username = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else "ندارد"
+@dp.message(F.text == "🛒 خرید کانفیگ")
+async def buy(message: Message):
+    await message.answer(
+        "🛒 دسته‌بندی خرید:\n\n"
+        "1️⃣ کانفیگ حجمی\n"
+        "2️⃣ کانفیگ نامحدود\n\n"
+        "برای مشاهده محصولات، با پشتیبانی تماس بگیر."
     )
 
-    name = message.from_user.full_name or "نامشخص"
 
-    try:
-        sent = await bot.send_message(
-            ADMIN_ID,
-            f"📩 تیکت جدید\n"
-            f"👤 نام مشتری: {name}\n"
-            f"🔹 نام کاربری: {username}\n"
-            f"🆔 شناسه مشتری: {message.from_user.id}\n\n"
-            f"💬 پیام:\n{message.text}"
-        )
-
-        db.execute(
-            "INSERT OR REPLACE INTO tickets VALUES (?, ?)",
-            (sent.message_id, message.from_user.id)
-        )
-        db.commit()
-
-        await message.answer(
-            "✅ تیکت شما ثبت شد.\n"
-            "لطفاً منتظر پاسخ پشتیبانی باشید. 🌹"
-        )
-
-    except Exception:
-        logging.exception("خطا در ارسال پیام مشتری")
-        await message.answer(
-            "ارسال پیام با مشکل مواجه شد. لطفاً بعداً تلاش کنید."
-        )
+@dp.message(F.text == "🔄 تمدید کانفیگ")
+async def renew(message: Message):
+    await message.answer("برای تمدید کانفیگ، لطفاً به پشتیبانی پیام بده.")
 
 
-# پاسخ مدیر با Reply
-@dp.message(F.from_user.id == ADMIN_ID)
-async def admin_reply(message: Message):
+@dp.message(F.text == "🎁 دعوت دوستان")
+async def referral(message: Message):
+    await message.answer(
+        "🎁 با دعوت ۵ کاربر جدید و معتبر، "
+        "۵ گیگابایت هدیه با اعتبار ۷ روز دریافت می‌کنی."
+    )
 
-    if not message.reply_to_message:
-        await message.answer(
-            "برای پاسخ به مشتری، روی پیام اصلی او Reply کنید."
-        )
-        return
 
-    result = db.execute(
-        "SELECT customer_id FROM tickets WHERE admin_message_id = ?",
-        (message.reply_to_message.message_id,)
-    ).fetchone()
+@dp.message(F.text == "🎫 کد هدیه")
+async def gift(message: Message):
+    await message.answer("کد هدیه را برای بررسی به پشتیبانی ارسال کن.")
 
-    if not result:
-        await message.answer("پیام مشتری پیدا نشد.")
-        return
 
-    customer_id = result[0]
+@dp.message(F.text == "📞 پشتیبانی")
+async def support(message: Message):
+    await message.answer("پیام خود را برای پشتیبانی ارسال کن.")
 
-    try:
-        await bot.copy_message(
-            chat_id=customer_id,
-            from_chat_id=ADMIN_ID,
-            message_id=message.message_id
-        )
-        await message.answer("✅ پاسخ برای مشتری ارسال شد.")
 
-    except Exception:
-        logging.exception("خطا در ارسال پاسخ مدیر")
-        await message.answer("ارسال پاسخ ناموفق بود.")
+@dp.message(F.text == "📖 راهنمای خرید")
+async def guide(message: Message):
+    await message.answer(
+        "📖 راهنمای خرید NOVA CONFIG\n\n"
+        "۱. محصول موردنظر را انتخاب کن.\n"
+        "۲. روش پرداخت را انتخاب کن.\n"
+        "۳. رسید پرداخت را ارسال کن.\n"
+        "۴. پس از تأیید، سفارش بررسی می‌شود."
+    )
 
 
 async def main():
-    await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("ربات پشتیبانی آماده اجراست.")
     await dp.start_polling(bot)
 
 
