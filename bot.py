@@ -1,3 +1,4 @@
+
 import os
 import re
 import uuid
@@ -5,10 +6,10 @@ import asyncio
 import logging
 import sqlite3
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
-    Message, CallbackQuery,
+    Message, CallbackQuery, TelegramObject,
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton
 )
@@ -20,7 +21,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB = "nova_config.db"
 
 if not TOKEN or ADMIN_ID <= 0:
-    raise RuntimeError("BOT_TOKEN و ADMIN_ID را در هاست تنظیم کن.")
+    raise RuntimeError("BOT_TOKEN و ADMIN_ID تنظیم نشده‌اند.")
 
 bot = Bot(TOKEN)
 dp = Dispatcher()
@@ -30,6 +31,17 @@ CATEGORIES = {
     "weekly": "📅 هفتگی",
     "monthly": "📅 ماهانه",
     "unlimited": "♾️ نامحدود"
+}
+
+SETTINGS = {
+    "global": "کل خدمات کاربران",
+    "buy": "خرید کانفیگ",
+    "prices": "مدیریت قیمت‌ها",
+    "gift": "کد هدیه",
+    "referrals": "دعوت دوستان",
+    "support": "پشتیبانی",
+    "orders": "سفارش‌های من",
+    "guide": "راهنمای خرید"
 }
 
 user_menu = ReplyKeyboardMarkup(
@@ -54,11 +66,14 @@ admin_menu = ReplyKeyboardMarkup(
         [KeyboardButton(text="📋 سفارش‌های در انتظار")],
         [KeyboardButton(text="🎫 تیکت‌های باز")],
         [KeyboardButton(text="👥 مدیریت مدیران")],
+        [KeyboardButton(text="⚙️ مدیریت ربات")],
         [KeyboardButton(text="🔙 بازگشت")]
     ],
     resize_keyboard=True
 )
 
+
+# ---------------- دیتابیس ----------------
 
 def db():
     con = sqlite3.connect(DB, timeout=30)
@@ -88,7 +103,6 @@ def init_db():
     )
     """)
 
-    # مدیر اصلی همیشه از ADMIN_ID خوانده می‌شود.
     c.execute(
         "INSERT OR IGNORE INTO admins(uid,added_by) VALUES(?,?)",
         (ADMIN_ID, ADMIN_ID)
@@ -159,192 +173,176 @@ def init_db():
 
     c.execute("PRAGMA table_info(orders)")
     columns = [r[1] for r in c.fetchall()]
-
     if "price" not in columns:
         c.execute(
             "ALTER TABLE orders ADD COLUMN price INTEGER DEFAULT 0"
         )
 
+    # تنظیمات جدید؛ اطلاعات قبلی دست‌نخورده می‌ماند.
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS bot_settings(
+        setting TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1
+    )
+    """)
+
+    for key in SETTINGS:
+        c.execute("""
+            INSERT OR IGNORE INTO bot_settings(setting,enabled)
+            VALUES(?,1)
+        """, (key,))
+
     con.commit()
     con.close()
 
+
+# ---------------- مدیران ----------------
 
 def get_admin_ids():
     con = db()
     c = con.cursor()
     c.execute("SELECT uid FROM admins")
-    ids = {row[0] for row in c.fetchall()}
+    result = {r[0] for r in c.fetchall()}
     con.close()
-
-    # مدیر اصلی حتی اگر از جدول حذف شود، مدیر باقی می‌ماند.
-    ids.add(ADMIN_ID)
-    return ids
+    result.add(ADMIN_ID)
+    return result
 
 
 def is_admin(uid):
     if uid == ADMIN_ID:
         return True
-
-    try:
-        con = db()
-        c = con.cursor()
-        c.execute("SELECT 1 FROM admins WHERE uid=?", (uid,))
-        result = c.fetchone() is not None
-        con.close()
-        return result
-    except Exception:
-        return False
+    con = db()
+    c = con.cursor()
+    c.execute("SELECT 1 FROM admins WHERE uid=?", (uid,))
+    result = c.fetchone() is not None
+    con.close()
+    return result
 
 
 async def notify_admins(text, reply_markup=None):
-    for admin_id in get_admin_ids():
+    for aid in get_admin_ids():
         try:
             await bot.send_message(
-                admin_id, text, reply_markup=reply_markup
+                aid, text, reply_markup=reply_markup
             )
         except Exception:
-            logging.exception("Admin notification failed: %s", admin_id)
+            logging.exception("Admin notification failed")
 
 
 async def notify_admins_photo(photo, caption, reply_markup=None):
-    for admin_id in get_admin_ids():
+    for aid in get_admin_ids():
         try:
             await bot.send_photo(
-                admin_id, photo,
+                aid, photo,
                 caption=caption,
                 reply_markup=reply_markup
             )
         except Exception:
-            logging.exception("Admin photo notification failed: %s", admin_id)
+            logging.exception("Admin photo notification failed")
 
 
 def clear_state(uid):
     states.pop(uid, None)
 
 
-def category_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=name, callback_data=f"cat:{key}"
-        )]
-        for key, name in CATEGORIES.items()
-    ])
+# ---------------- تنظیمات ربات ----------------
 
-
-# ---------------- مدیریت مدیران ----------------
-
-@dp.message(F.text == "👥 مدیریت مدیران")
-async def admin_management(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="➕ افزودن مدیر",
-            callback_data="admin_add"
-        )],
-        [InlineKeyboardButton(
-            text="📋 مشاهده و حذف مدیران",
-            callback_data="admin_list"
-        )]
-    ])
-
-    await message.answer(
-        "👥 مدیریت مدیران NOVA CONFIG\n\n"
-        "از این بخش می‌توانی مدیر جدید اضافه یا مدیران قبلی را حذف کنی.",
-        reply_markup=keyboard
-    )
-
-
-@dp.callback_query(F.data == "admin_add")
-async def admin_add_start(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        await call.answer("دسترسی ندارید.", show_alert=True)
-        return
-
-    states[call.from_user.id] = {"step": "add_admin"}
-
-    await call.message.answer(
-        "🆔 آیدی عددی تلگرام شخص موردنظر را بفرست.\n\n"
-        "مثال:\n123456789"
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "admin_list")
-async def admin_list(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        await call.answer("دسترسی ندارید.", show_alert=True)
-        return
-
-    ids = sorted(get_admin_ids())
-
-    if not ids:
-        await call.message.answer("مدیری وجود ندارد.")
-        await call.answer()
-        return
-
-    await call.message.answer("📋 فهرست مدیران:")
-
-    for uid in ids:
-        if uid == ADMIN_ID:
-            text = f"👑 مدیر اصلی\n🆔 {uid}\nقابل حذف نیست."
-            await call.message.answer(text)
-        else:
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
-                    text="🗑 حذف این مدیر",
-                    callback_data=f"admin_remove:{uid}"
-                )]
-            ])
-            await call.message.answer(
-                f"👤 مدیر\n🆔 {uid}",
-                reply_markup=keyboard
-            )
-
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("admin_remove:"))
-async def admin_remove(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        await call.answer("دسترسی ندارید.", show_alert=True)
-        return
-
-    try:
-        uid = int(call.data.split(":")[1])
-    except ValueError:
-        await call.answer("آیدی نامعتبر است.")
-        return
-
-    if uid == ADMIN_ID:
-        await call.answer(
-            "مدیر اصلی قابل حذف نیست.",
-            show_alert=True
-        )
-        return
-
+def setting_enabled(name):
     con = db()
     c = con.cursor()
-    c.execute("DELETE FROM admins WHERE uid=?", (uid,))
-    deleted = c.rowcount
+    c.execute(
+        "SELECT enabled FROM bot_settings WHERE setting=?",
+        (name,)
+    )
+    row = c.fetchone()
+    con.close()
+    return bool(row[0]) if row else True
+
+
+def set_setting(name, value):
+    con = db()
+    c = con.cursor()
+    c.execute("""
+        INSERT INTO bot_settings(setting,enabled)
+        VALUES(?,?)
+        ON CONFLICT(setting)
+        DO UPDATE SET enabled=excluded.enabled
+    """, (name, int(value)))
     con.commit()
     con.close()
 
-    if deleted:
-        await call.message.answer(
-            f"✅ مدیر با آیدی {uid} حذف شد."
-        )
-        try:
-            await bot.send_message(
-                uid, "دسترسی مدیریت شما از NOVA CONFIG حذف شد."
-            )
-        except Exception:
-            pass
-    else:
-        await call.message.answer("این آیدی در فهرست مدیران نبود.")
 
-    await call.answer("انجام شد.")
+def settings_keyboard():
+    rows = []
+
+    for key, title in SETTINGS.items():
+        status = "🟢 روشن" if setting_enabled(key) else "🔴 خاموش"
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{title} | {status}",
+                callback_data=f"setting:{key}"
+            )
+        ])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def user_access(message, section=None):
+    uid = message.from_user.id
+
+    if is_admin(uid):
+        return True
+
+    if not setting_enabled("global"):
+        await message.answer(
+            "🔴 خدمات JUMP VPN موقتاً غیرفعال است.\n"
+            "لطفاً بعداً مراجعه کن."
+        )
+        return False
+
+    if section and not setting_enabled(section):
+        await message.answer(
+            "⛔ این بخش موقتاً غیرفعال شده است."
+        )
+        return False
+
+    return True
+
+
+@dp.message(F.text == "⚙️ مدیریت ربات")
+async def bot_settings_panel(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ فقط مدیر اصلی اجازه دارد.")
+        return
+
+    await message.answer(
+        "⚙️ مدیریت ربات JUMP VPN\n\n"
+        "برای روشن یا خاموش‌کردن هر بخش روی آن بزن:",
+        reply_markup=settings_keyboard()
+    )
+
+
+@dp.callback_query(F.data.startswith("setting:"))
+async def change_setting(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("فقط مدیر اصلی مجاز است.", show_alert=True)
+        return
+
+    key = call.data.split(":", 1)[1]
+
+    if key not in SETTINGS:
+        await call.answer("تنظیم نامعتبر است.", show_alert=True)
+        return
+
+    value = not setting_enabled(key)
+    set_setting(key, value)
+
+    await call.message.edit_reply_markup(
+        reply_markup=settings_keyboard()
+    )
+    await call.answer(
+        "بخش روشن شد." if value else "بخش خاموش شد."
+    )
 
 
 # ---------------- شروع ربات ----------------
@@ -352,6 +350,10 @@ async def admin_remove(call: CallbackQuery):
 @dp.message(CommandStart())
 async def start(message: Message):
     uid = message.from_user.id
+
+    if not await user_access(message):
+        return
+
     args = message.text.split(maxsplit=1)
     inviter = None
 
@@ -384,8 +386,7 @@ async def start(message: Message):
 
         if valid_inviter:
             c.execute("""
-                UPDATE users SET referrals=referrals+1
-                WHERE uid=?
+                UPDATE users SET referrals=referrals+1 WHERE uid=?
             """, (valid_inviter,))
 
             c.execute("""
@@ -397,15 +398,13 @@ async def start(message: Message):
                 c.execute("""
                     UPDATE users SET rewarded=rewarded+1 WHERE uid=?
                 """, (valid_inviter,))
-
                 await bot.send_message(
                     valid_inviter,
-                    "🎉 تبریک! پاداش ۵ گیگ با اعتبار ۷ روز برایت ثبت شد.\n"
+                    "🎉 پاداش دعوت شما ثبت شد: ۵ گیگ با اعتبار ۷ روز.\n"
                     "برای دریافت با پشتیبانی هماهنگ کن."
                 )
-
                 await notify_admins(
-                    f"🎁 پاداش دعوت برای کاربر {valid_inviter}\n"
+                    f"🎁 پاداش دعوت\nکاربر: {valid_inviter}\n"
                     f"تعداد دعوت: {referrals}"
                 )
     else:
@@ -422,15 +421,13 @@ async def start(message: Message):
     clear_state(uid)
 
     await message.answer(
-        "🌐 به NOVA CONFIG خوش آمدید!\n\n"
-        "🚀 فروشگاه کانفیگ با پلن‌های متنوع\n\n"
-        "💎 خدمات ما:\n"
+        "🌐 به JUMP VPN خوش آمدید!\n\n"
+        "🚀 فروشگاه کانفیگ با پلن‌های متنوع\n"
         "🔹 پلن‌های هفتگی و ماهانه\n"
-        "🔹 کانفیگ‌های حجمی و نامحدود\n"
+        "🔹 کانفیگ حجمی و نامحدود\n"
         "🔹 ارسال QR یا متن کانفیگ\n"
         "🔹 ثبت و پیگیری سفارش\n"
-        "🔹 پشتیبانی تیکتی\n"
-        "🔹 کد هدیه و دعوت دوستان\n\n"
+        "🔹 پشتیبانی و کد هدیه\n\n"
         "برای شروع یکی از گزینه‌های منو را انتخاب کن.",
         reply_markup=user_menu
     )
@@ -445,9 +442,101 @@ async def admin_panel(message: Message):
 
     clear_state(message.from_user.id)
     await message.answer(
-        "⚙️ پنل مدیریت NOVA CONFIG",
+        "⚙️ پنل مدیریت JUMP VPN",
         reply_markup=admin_menu
     )
+
+
+# ---------------- مدیریت مدیران ----------------
+
+@dp.message(F.text == "👥 مدیریت مدیران")
+async def admin_management(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ فقط مدیر اصلی مجاز است.")
+        return
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="➕ افزودن مدیر", callback_data="admin_add"
+        )],
+        [InlineKeyboardButton(
+            text="📋 فهرست مدیران", callback_data="admin_list"
+        )]
+    ])
+    await message.answer("👥 مدیریت مدیران", reply_markup=keyboard)
+
+
+@dp.callback_query(F.data == "admin_add")
+async def admin_add_start(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("فقط مدیر اصلی مجاز است.", show_alert=True)
+        return
+
+    states[call.from_user.id] = {"step": "add_admin"}
+    await call.message.answer("آیدی عددی مدیر جدید را بفرست:")
+    await call.answer()
+
+
+@dp.callback_query(F.data == "admin_list")
+async def admin_list(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("فقط مدیر اصلی مجاز است.", show_alert=True)
+        return
+
+    for uid in sorted(get_admin_ids()):
+        if uid == ADMIN_ID:
+            await call.message.answer(
+                f"👑 مدیر اصلی\n🆔 {uid}\nقابل حذف نیست."
+            )
+        else:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="🗑 حذف مدیر",
+                    callback_data=f"admin_remove:{uid}"
+                )
+            ]])
+            await call.message.answer(
+                f"👤 مدیر\n🆔 {uid}",
+                reply_markup=keyboard
+            )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("admin_remove:"))
+async def admin_remove(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("فقط مدیر اصلی مجاز است.", show_alert=True)
+        return
+
+    try:
+        uid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("آیدی نامعتبر است.")
+        return
+
+    if uid == ADMIN_ID:
+        await call.answer("مدیر اصلی قابل حذف نیست.", show_alert=True)
+        return
+
+    con = db()
+    c = con.cursor()
+    c.execute("DELETE FROM admins WHERE uid=?", (uid,))
+    deleted = c.rowcount
+    con.commit()
+    con.close()
+
+    if deleted:
+        await call.message.answer(f"مدیر {uid} حذف شد.")
+        try:
+            await bot.send_message(
+                uid, "دسترسی مدیریت شما حذف شد."
+            )
+        except Exception:
+            pass
+    else:
+        await call.message.answer("این مدیر وجود ندارد.")
+
+    await call.answer("انجام شد.")
 
 
 # ---------------- مدیریت قیمت‌ها ----------------
@@ -456,7 +545,8 @@ async def send_price_panel(message):
     con = db()
     c = con.cursor()
     c.execute("""
-        SELECT id,title,price,active FROM products ORDER BY id
+        SELECT id,title,volume,duration,price,active
+        FROM products ORDER BY id DESC
     """)
     rows = c.fetchall()
     con.close()
@@ -465,42 +555,48 @@ async def send_price_panel(message):
         await message.answer("هنوز محصولی نساخته‌ای.")
         return
 
-    for pid, title, price, active in rows:
+    await message.answer("💰 محصولات و قیمت‌های JUMP VPN:")
+
+    for pid, title, volume, duration, price, active in rows:
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="💰 تغییر قیمت",
+                callback_data=f"editprice:{pid}"
+            )],
             [
-                InlineKeyboardButton(
-                    text="💰 تغییر قیمت",
-                    callback_data=f"editprice:{pid}"
-                ),
                 InlineKeyboardButton(
                     text="✏️ ویرایش مشخصات",
                     callback_data=f"editproduct:{pid}"
-                )
-            ],
-            [
+                ),
                 InlineKeyboardButton(
                     text="🔄 فعال/غیرفعال",
                     callback_data=f"toggle:{pid}"
-                ),
-                InlineKeyboardButton(
-                    text="🗑 حذف",
-                    callback_data=f"delete:{pid}"
                 )
-            ]
+            ],
+            [InlineKeyboardButton(
+                text="🗑 حذف",
+                callback_data=f"delete:{pid}"
+            )]
         ])
 
         await message.answer(
             f"📦 {title}\n"
+            f"📊 حجم: {volume}\n"
+            f"⏳ اعتبار: {duration}\n"
             f"💰 قیمت: {price:,} تومان\n"
-            f"وضعیت: {'فعال' if active else 'غیرفعال'}",
+            f"وضعیت: {'فعال 🟢' if active else 'غیرفعال 🔴'}",
             reply_markup=keyboard
         )
 
 
 @dp.message(F.text == "💰 مدیریت قیمت‌ها")
 async def price_panel(message: Message):
-    if is_admin(message.from_user.id):
-        await send_price_panel(message)
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ دسترسی ندارید.")
+        return
+
+    clear_state(message.from_user.id)
+    await send_price_panel(message)
 
 
 @dp.callback_query(F.data.startswith("editprice:"))
@@ -509,7 +605,12 @@ async def edit_price_start(call: CallbackQuery):
         await call.answer("دسترسی ندارید.", show_alert=True)
         return
 
-    pid = int(call.data.split(":")[1])
+    try:
+        pid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("شناسه نامعتبر است.")
+        return
+
     con = db()
     c = con.cursor()
     c.execute("SELECT title,price FROM products WHERE id=?", (pid,))
@@ -525,8 +626,11 @@ async def edit_price_start(call: CallbackQuery):
     }
 
     await call.message.answer(
-        f"قیمت جدید برای {product[0]} را وارد کن.\n"
-        f"قیمت فعلی: {product[1]:,} تومان"
+        f"💰 تغییر قیمت: {product[0]}\n"
+        f"قیمت فعلی: {product[1]:,} تومان\n\n"
+        "قیمت جدید را به عدد بفرست.\n"
+        "مثال: 85000\n"
+        "برای لغو /cancel"
     )
     await call.answer()
 
@@ -537,7 +641,12 @@ async def edit_product_start(call: CallbackQuery):
         await call.answer("دسترسی ندارید.", show_alert=True)
         return
 
-    pid = int(call.data.split(":")[1])
+    try:
+        pid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("شناسه نامعتبر است.")
+        return
+
     con = db()
     c = con.cursor()
     c.execute("""
@@ -554,10 +663,9 @@ async def edit_product_start(call: CallbackQuery):
     states[call.from_user.id] = {
         "step": "edit_product", "product": pid
     }
-
     await call.message.answer(
         "مشخصات جدید را در ۴ خط بفرست:\n"
-        "دسته: weekly یا monthly یا unlimited\n"
+        "weekly یا monthly یا unlimited\n"
         "نام محصول\nحجم\nمدت اعتبار"
     )
     await call.answer()
@@ -566,10 +674,15 @@ async def edit_product_start(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("toggle:"))
 async def toggle_product(call: CallbackQuery):
     if not is_admin(call.from_user.id):
-        await call.answer("دسترسی ندارید.")
+        await call.answer("دسترسی ندارید.", show_alert=True)
         return
 
-    pid = int(call.data.split(":")[1])
+    try:
+        pid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("شناسه نامعتبر است.")
+        return
+
     con = db()
     c = con.cursor()
     c.execute("""
@@ -577,8 +690,13 @@ async def toggle_product(call: CallbackQuery):
         SET active=CASE WHEN active=1 THEN 0 ELSE 1 END
         WHERE id=?
     """, (pid,))
+    changed = c.rowcount
     con.commit()
     con.close()
+
+    if not changed:
+        await call.answer("محصول پیدا نشد.", show_alert=True)
+        return
 
     await call.answer("وضعیت محصول تغییر کرد.")
     await send_price_panel(call.message)
@@ -587,19 +705,22 @@ async def toggle_product(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("delete:"))
 async def delete_product(call: CallbackQuery):
     if not is_admin(call.from_user.id):
-        await call.answer("دسترسی ندارید.")
+        await call.answer("دسترسی ندارید.", show_alert=True)
         return
 
-    pid = int(call.data.split(":")[1])
+    try:
+        pid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("شناسه نامعتبر است.")
+        return
+
     con = db()
     c = con.cursor()
     c.execute("SELECT COUNT(*) FROM orders WHERE product_id=?", (pid,))
     has_orders = c.fetchone()[0]
 
     if has_orders:
-        c.execute(
-            "UPDATE products SET active=0 WHERE id=?", (pid,)
-        )
+        c.execute("UPDATE products SET active=0 WHERE id=?", (pid,))
         result = "محصول سفارش قبلی دارد؛ غیرفعال شد."
     else:
         c.execute("DELETE FROM stock WHERE product_id=?", (pid,))
@@ -609,9 +730,29 @@ async def delete_product(call: CallbackQuery):
     con.commit()
     con.close()
     await call.answer(result, show_alert=True)
+    await send_price_panel(call.message)
 
 
 # ---------------- خرید ----------------
+
+def category_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=name, callback_data=f"cat:{key}"
+        )]
+        for key, name in CATEGORIES.items()
+    ])
+
+
+@dp.message(F.text == "🛒 خرید کانفیگ")
+async def buy(message: Message):
+    if not await user_access(message, "buy"):
+        return
+    await message.answer(
+        "دسته موردنظر را انتخاب کن:",
+        reply_markup=category_keyboard()
+    )
+
 
 async def show_products(message, category):
     con = db()
@@ -636,38 +777,33 @@ async def show_products(message, category):
             SELECT COUNT(*) FROM stock
             WHERE product_id=? AND used=0
         """, (pid,))
-        stock_count = c.fetchone()[0]
+        count = c.fetchone()[0]
         con.close()
 
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
                 text="🛒 ثبت سفارش",
                 callback_data=f"order:{pid}"
-            )]
-        ])
+            )
+        ]])
 
         await message.answer(
             f"📦 {title}\n"
             f"📊 حجم: {volume}\n"
             f"⏳ اعتبار: {duration}\n"
             f"💰 قیمت: {price:,} تومان\n"
-            f"📦 موجودی: {stock_count}",
+            f"📦 موجودی: {count}",
             reply_markup=keyboard
         )
 
 
-@dp.message(F.text == "🛒 خرید کانفیگ")
-async def buy(message: Message):
-    await message.answer(
-        "دسته موردنظر را انتخاب کن:",
-        reply_markup=category_keyboard()
-    )
-
-
 @dp.callback_query(F.data.startswith("cat:"))
 async def choose_category(call: CallbackQuery):
-    cat = call.data.split(":")[1]
+    if not setting_enabled("global") or not setting_enabled("buy"):
+        await call.answer("خرید موقتاً غیرفعال است.", show_alert=True)
+        return
 
+    cat = call.data.split(":")[1]
     if cat not in CATEGORIES:
         await call.answer("دسته نامعتبر است.")
         return
@@ -678,6 +814,10 @@ async def choose_category(call: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("order:"))
 async def make_order(call: CallbackQuery):
+    if not setting_enabled("global") or not setting_enabled("buy"):
+        await call.answer("خرید موقتاً غیرفعال است.", show_alert=True)
+        return
+
     try:
         pid = int(call.data.split(":")[1])
     except ValueError:
@@ -722,7 +862,7 @@ async def make_order(call: CallbackQuery):
     )
 
 
-# ---------------- دریافت رسید و موجودی ----------------
+# ---------------- دریافت عکس و رسید ----------------
 
 @dp.message(F.photo)
 async def receive_photo(message: Message):
@@ -740,23 +880,28 @@ async def receive_photo(message: Message):
         c = con.cursor()
         c.execute("""
             UPDATE orders SET receipt=?,status='waiting_admin'
-            WHERE id=? AND uid=?
+            WHERE id=? AND uid=? AND status='waiting_receipt'
         """, (photo, oid, uid))
+        changed = c.rowcount
         con.commit()
         con.close()
         clear_state(uid)
+
+        if not changed:
+            await message.answer("این سفارش دیگر منتظر رسید نیست.")
+            return
 
         await message.answer("رسید دریافت شد؛ منتظر بررسی مدیر باش.")
 
         await notify_admins_photo(
             photo,
-            f"🧾 رسید سفارش {oid}\n🆔 آیدی مشتری: {uid}",
-            InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
+            f"🧾 رسید سفارش {oid}\n🆔 مشتری: {uid}",
+            InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
                     text="✅ تأیید پرداخت و تحویل",
                     callback_data=f"approve:{oid}"
-                )]
-            ])
+                )
+            ]])
         )
         return
 
@@ -766,9 +911,10 @@ async def receive_photo(message: Message):
 
         con = db()
         c = con.cursor()
-        c.execute("""
-            INSERT INTO stock(product_id,photo) VALUES(?,?)
-        """, (pid, photo))
+        c.execute(
+            "INSERT INTO stock(product_id,photo) VALUES(?,?)",
+            (pid, photo)
+        )
         con.commit()
         con.close()
 
@@ -815,23 +961,25 @@ async def approve(call: CallbackQuery):
     item = c.fetchone()
 
     if not item:
-        c.execute("""
-            UPDATE orders SET status='waiting_stock' WHERE id=?
-        """, (oid,))
+        c.execute(
+            "UPDATE orders SET status='waiting_stock' WHERE id=?",
+            (oid,)
+        )
         con.commit()
         con.close()
-
         await bot.send_message(
             uid,
             "پرداخت بررسی شد، اما موجودی تمام شده است. "
-            "سفارش شما در انتظار تأمین موجودی است."
+            "سفارش در انتظار تأمین موجودی است."
         )
         await call.answer("موجودی تمام شده است.", show_alert=True)
         return
 
     sid, photo, config = item
+
     c.execute(
-        "UPDATE stock SET used=1 WHERE id=? AND used=0", (sid,)
+        "UPDATE stock SET used=1 WHERE id=? AND used=0",
+        (sid,)
     )
 
     if c.rowcount != 1:
@@ -867,6 +1015,9 @@ async def approve(call: CallbackQuery):
 
 @dp.message(F.text == "📦 سفارش‌های من")
 async def my_orders(message: Message):
+    if not await user_access(message, "orders"):
+        return
+
     con = db()
     c = con.cursor()
     c.execute("""
@@ -902,6 +1053,8 @@ async def my_orders(message: Message):
 
 @dp.message(F.text == "🎫 کد هدیه")
 async def gift_start(message: Message):
+    if not await user_access(message, "gift"):
+        return
     states[message.from_user.id] = {"step": "gift"}
     await message.answer("🎁 کد هدیه خود را وارد کن:")
 
@@ -928,9 +1081,10 @@ async def check_gift(message: Message, code: str):
         return
 
     try:
-        c.execute("""
-            INSERT INTO gift_uses(code_id,uid) VALUES(?,?)
-        """, (gid, message.from_user.id))
+        c.execute(
+            "INSERT INTO gift_uses(code_id,uid) VALUES(?,?)",
+            (gid, message.from_user.id)
+        )
     except sqlite3.IntegrityError:
         con.close()
         await message.answer("این کد را قبلاً استفاده کرده‌ای.")
@@ -957,8 +1111,7 @@ async def check_gift(message: Message, code: str):
 
     await notify_admins(
         f"🎁 استفاده از کد {code.upper()}\n"
-        f"کاربر: {message.from_user.id}\n"
-        f"جایزه: {reward}"
+        f"کاربر: {message.from_user.id}\nجایزه: {reward}"
     )
 
 
@@ -966,15 +1119,19 @@ async def check_gift(message: Message, code: str):
 
 @dp.message(F.text == "🎁 دعوت دوستان")
 async def referrals(message: Message):
+    if not await user_access(message, "referrals"):
+        return
+
     uid = message.from_user.id
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{uid}"
 
     con = db()
     c = con.cursor()
-    c.execute("""
-        SELECT referrals,rewarded FROM users WHERE uid=?
-    """, (uid,))
+    c.execute(
+        "SELECT referrals,rewarded FROM users WHERE uid=?",
+        (uid,)
+    )
     row = c.fetchone()
     con.close()
 
@@ -982,7 +1139,7 @@ async def referrals(message: Message):
     remaining = 5 - (count % 5)
 
     await message.answer(
-        "🎁 دعوت دوستان NOVA CONFIG\n\n"
+        "🎁 دعوت دوستان JUMP VPN\n\n"
         f"👥 دعوت موفق: {count}\n"
         f"🏆 مراحل پاداش: {rewarded}\n"
         f"👤 تا پاداش بعدی: {remaining}\n\n"
@@ -995,22 +1152,26 @@ async def referrals(message: Message):
 
 @dp.message(F.text == "📞 پشتیبانی")
 async def support_start(message: Message):
+    if not await user_access(message, "support"):
+        return
+
     states[message.from_user.id] = {"step": "support"}
     await message.answer(
-        "📞 پشتیبانی NOVA CONFIG\n\n"
+        "📞 پشتیبانی JUMP VPN\n\n"
         "پیام خود را ارسال کن تا برای مدیر تیکت شود."
     )
 
 
 async def create_ticket(message: Message):
     uid = message.from_user.id
-    text = message.text or message.caption or "پیام مشتری"
+    text_value = message.text or message.caption or "پیام مشتری"
 
     con = db()
     c = con.cursor()
-    c.execute("""
-        INSERT INTO tickets(uid,message) VALUES(?,?)
-    """, (uid, text))
+    c.execute(
+        "INSERT INTO tickets(uid,message) VALUES(?,?)",
+        (uid, text_value)
+    )
     tid = c.lastrowid
     con.commit()
     con.close()
@@ -1025,9 +1186,9 @@ async def create_ticket(message: Message):
     await notify_admins(
         f"🎫 تیکت جدید {tid}\n"
         f"👤 نام: {message.from_user.full_name}\n"
-        f"🆔 آیدی عددی: {uid}\n"
+        f"🆔 آیدی: {uid}\n"
         f"🔗 یوزرنیم: {username}\n\n"
-        f"💬 پیام:\n{text}",
+        f"💬 پیام:\n{text_value}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(
                 text="↩️ پاسخ به تیکت",
@@ -1047,7 +1208,12 @@ async def reply_start(call: CallbackQuery):
         await call.answer("دسترسی ندارید.")
         return
 
-    tid = int(call.data.split(":")[1])
+    try:
+        tid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("شماره تیکت نامعتبر است.")
+        return
+
     states[call.from_user.id] = {
         "step": "reply", "ticket": tid
     }
@@ -1061,11 +1227,17 @@ async def close_ticket(call: CallbackQuery):
         await call.answer("دسترسی ندارید.")
         return
 
-    tid = int(call.data.split(":")[1])
+    try:
+        tid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("شماره تیکت نامعتبر است.")
+        return
+
     con = db()
     c = con.cursor()
     c.execute(
-        "UPDATE tickets SET status='closed' WHERE id=?", (tid,)
+        "UPDATE tickets SET status='closed' WHERE id=?",
+        (tid,)
     )
     con.commit()
     con.close()
@@ -1092,9 +1264,9 @@ async def open_tickets(message: Message):
         await message.answer("تیکت بازی وجود ندارد.")
         return
 
-    for tid, uid, text in rows:
+    for tid, uid, text_value in rows:
         await message.answer(
-            f"🎫 تیکت {tid}\n🆔 مشتری: {uid}\n💬 {text}",
+            f"🎫 تیکت {tid}\n🆔 مشتری: {uid}\n💬 {text_value}",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
                     text="↩️ پاسخ",
@@ -1160,7 +1332,12 @@ async def stock_choose(call: CallbackQuery):
         await call.answer("دسترسی ندارید.")
         return
 
-    pid = int(call.data.split(":")[1])
+    try:
+        pid = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("محصول نامعتبر است.")
+        return
+
     states[call.from_user.id] = {
         "step": "stock", "product": pid
     }
@@ -1179,7 +1356,7 @@ async def gift_create_start(message: Message):
     await message.answer(
         "اطلاعات کد را در ۳ خط بفرست:\n\n"
         "کد\nجایزه دلخواه\nحداکثر تعداد استفاده\n\n"
-        "مثال:\nNOVA5GB\n۵ گیگ کانفیگ با اعتبار ۷ روز\n5"
+        "مثال:\nJUMP5GB\n۵ گیگ با اعتبار ۷ روز\n5"
     )
 
 
@@ -1231,12 +1408,12 @@ async def pending_orders(message: Message):
     for oid, uid in rows:
         await message.answer(
             f"سفارش: {oid}\nمشتری: {uid}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
                     text="✅ تأیید و تحویل",
                     callback_data=f"approve:{oid}"
-                )]
-            ])
+                )
+            ]])
         )
 
 
@@ -1244,16 +1421,19 @@ async def pending_orders(message: Message):
 
 @dp.message(F.text == "📖 راهنمای خرید")
 async def guide(message: Message):
+    if not await user_access(message, "guide"):
+        return
+
     await message.answer(
-        "📖 راهنمای خرید NOVA CONFIG\n\n"
+        "📖 راهنمای خرید JUMP VPN\n\n"
         "۱. وارد بخش خرید کانفیگ شو.\n"
         "۲. دسته هفتگی، ماهانه یا نامحدود را انتخاب کن.\n"
-        "۳. حجم و مدت اعتبار محصول را بررسی کن.\n"
+        "۳. مشخصات محصول را بررسی کن.\n"
         "۴. روی ثبت سفارش بزن.\n"
-        "۵. مبلغ نمایش‌داده‌شده را پرداخت کن.\n"
+        "۵. مبلغ را پرداخت کن.\n"
         "۶. تصویر رسید را برای ربات بفرست.\n"
         "۷. مدیر رسید را بررسی می‌کند.\n"
-        "۸. پس از تأیید و وجود موجودی، QR یا متن کانفیگ ارسال می‌شود.\n\n"
+        "۸. پس از تأیید و وجود موجودی، کانفیگ ارسال می‌شود.\n\n"
         "برای پیگیری از بخش سفارش‌های من استفاده کن."
     )
 
@@ -1266,7 +1446,7 @@ async def back(message: Message):
 
     if is_admin(message.from_user.id):
         await message.answer(
-            "به منوی اصلی برگشتی.",
+            "به منوی مدیریت برگشتی.",
             reply_markup=admin_menu
         )
     else:
@@ -1293,31 +1473,33 @@ async def text_steps(message: Message):
         return
 
     step = state.get("step")
-    text = message.text.strip()
+    text_value = message.text.strip()
 
     if step == "gift":
+        if not await user_access(message, "gift"):
+            return
         clear_state(uid)
-        await check_gift(message, text)
+        await check_gift(message, text_value)
         return
 
     if step == "support":
+        if not await user_access(message, "support"):
+            return
         clear_state(uid)
         await create_ticket(message)
         return
 
     if step == "add_admin":
-        if not is_admin(uid):
+        if uid != ADMIN_ID:
             clear_state(uid)
             return
 
         try:
-            new_admin = int(text)
+            new_admin = int(text_value)
             if new_admin <= 0:
                 raise ValueError
         except ValueError:
-            await message.answer(
-                "آیدی عددی معتبر نیست. فقط عدد بفرست."
-            )
+            await message.answer("آیدی باید عدد معتبر باشد.")
             return
 
         if new_admin == ADMIN_ID:
@@ -1345,13 +1527,12 @@ async def text_steps(message: Message):
             try:
                 await bot.send_message(
                     new_admin,
-                    "🎉 شما به مدیران NOVA CONFIG اضافه شدید.\n"
-                    "برای ورود به پنل، ربات را باز و /admin را ارسال کن."
+                    "🎉 شما به مدیران JUMP VPN اضافه شدید.\n"
+                    "برای ورود به پنل /admin را ارسال کن."
                 )
             except Exception:
                 await message.answer(
-                    "توجه: مدیر جدید باید ابتدا ربات را Start کند "
-                    "تا بتواند پیام‌های ربات را دریافت کند."
+                    "مدیر جدید باید ابتدا ربات را Start کند."
                 )
         else:
             await message.answer(
@@ -1365,31 +1546,49 @@ async def text_steps(message: Message):
 
     if step == "edit_price":
         try:
-            price = int(text.replace(",", "").replace(" ", ""))
+            price_text = (
+                text_value.replace(",", "")
+                .replace("٬", "")
+                .replace(" ", "")
+            )
+            price = int(price_text)
             if price < 0:
                 raise ValueError
         except ValueError:
-            await message.answer("قیمت باید عدد صحیح و غیرمنفی باشد.")
+            await message.answer(
+                "قیمت باید عدد صحیح و غیرمنفی باشد.\n"
+                "مثال: 85000"
+            )
             return
 
         pid = state["product"]
         con = db()
         c = con.cursor()
         c.execute(
-            "UPDATE products SET price=? WHERE id=?", (price, pid)
+            "UPDATE products SET price=? WHERE id=?",
+            (price, pid)
         )
+        changed = c.rowcount
         con.commit()
         con.close()
 
         clear_state(uid)
-        await message.answer(
-            f"✅ قیمت تغییر کرد.\nقیمت جدید: {price:,} تومان",
-            reply_markup=admin_menu
-        )
+
+        if changed:
+            await message.answer(
+                f"✅ قیمت با موفقیت ذخیره شد.\n"
+                f"قیمت جدید: {price:,} تومان",
+                reply_markup=admin_menu
+            )
+        else:
+            await message.answer(
+                "محصول پیدا نشد و قیمت تغییر نکرد.",
+                reply_markup=admin_menu
+            )
         return
 
     if step == "edit_product":
-        parts = text.splitlines()
+        parts = text_value.splitlines()
 
         if len(parts) != 4 or parts[0] not in CATEGORIES:
             await message.answer(
@@ -1416,7 +1615,7 @@ async def text_steps(message: Message):
         return
 
     if step == "new_product":
-        parts = text.splitlines()
+        parts = text_value.splitlines()
 
         if len(parts) != 5 or parts[0] not in CATEGORIES:
             await message.answer(
@@ -1425,7 +1624,7 @@ async def text_steps(message: Message):
             return
 
         try:
-            price = int(parts[4].replace(",", ""))
+            price = int(parts[4].replace(",", "").replace("٬", ""))
             if price < 0:
                 raise ValueError
         except ValueError:
@@ -1449,7 +1648,7 @@ async def text_steps(message: Message):
         return
 
     if step == "new_gift":
-        parts = text.splitlines()
+        parts = text_value.splitlines()
 
         if len(parts) != 3:
             await message.answer("سه خط طبق نمونه بفرست.")
@@ -1502,9 +1701,10 @@ async def text_steps(message: Message):
 
         con = db()
         c = con.cursor()
-        c.execute("""
-            INSERT INTO stock(product_id,config) VALUES(?,?)
-        """, (pid, text))
+        c.execute(
+            "INSERT INTO stock(product_id,config) VALUES(?,?)",
+            (pid, text_value)
+        )
         con.commit()
         con.close()
 
@@ -1520,7 +1720,8 @@ async def text_steps(message: Message):
         con = db()
         c = con.cursor()
         c.execute(
-            "SELECT uid,status FROM tickets WHERE id=?", (tid,)
+            "SELECT uid,status FROM tickets WHERE id=?",
+            (tid,)
         )
         row = c.fetchone()
         con.close()
@@ -1534,19 +1735,47 @@ async def text_steps(message: Message):
         try:
             await bot.send_message(
                 row[0],
-                f"📩 پاسخ پشتیبانی به تیکت {tid}:\n\n{text}"
+                f"📩 پاسخ پشتیبانی به تیکت {tid}:\n\n{text_value}"
             )
             await message.answer("✅ پاسخ برای مشتری ارسال شد.")
         except Exception:
             await message.answer(
-                "ارسال ناموفق بود. مشتری باید ابتدا ربات را Start کرده باشد."
+                "ارسال ناموفق بود؛ مشتری باید ابتدا ربات را Start کند."
             )
         return
 
 
+# ---------------- جلوگیری از استفاده کاربران در توقف کامل ----------------
+
+class GlobalStopMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+
+        if user and user.id != ADMIN_ID:
+            if not setting_enabled("global"):
+                if isinstance(event, Message):
+                    await event.answer(
+                        "🔴 خدمات JUMP VPN موقتاً غیرفعال است."
+                    )
+                elif isinstance(event, CallbackQuery):
+                    await event.answer(
+                        "🔴 خدمات ربات موقتاً متوقف است.",
+                        show_alert=True
+                    )
+                return
+
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(GlobalStopMiddleware())
+dp.callback_query.outer_middleware(GlobalStopMiddleware())
+
+
+# ---------------- اجرای ربات ----------------
+
 async def main():
     init_db()
-    logging.info("NOVA CONFIG started")
+    logging.info("JUMP VPN started")
     await dp.start_polling(bot)
 
 
