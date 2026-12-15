@@ -278,7 +278,7 @@ async def admin_management(message: Message):
         [InlineKeyboardButton(text="📋 مشاهده و حذف مدیران", callback_data="admin_list")]
     ])
     await message.answer("👥 مدیریت مدیران", reply_markup=kb)
-    @dp.callback_query(F.data == "admin_add")
+@dp.callback_query(F.data == "admin_add")
 async def admin_add_start(call: CallbackQuery):
     if not is_admin(call.from_user.id):
         await call.answer("دسترسی ندارید.", show_alert=True)
