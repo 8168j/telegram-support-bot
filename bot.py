@@ -556,7 +556,7 @@ async def make_order(call: CallbackQuery):
         await call.answer("محصول نامعتبر است."); return
     con = db()
     product = con.execute("SELECT title,price FROM products WHERE id=? AND active=1", (pid,)).fetchone()
-        if not product:
+    if not product:
         con.close()
         await call.answer("محصول پیدا نشد.", show_alert=True); return
     tracking = uuid.uuid4().hex[:10].upper()
